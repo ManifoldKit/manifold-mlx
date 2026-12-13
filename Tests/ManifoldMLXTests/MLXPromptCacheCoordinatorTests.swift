@@ -38,9 +38,48 @@ final class MLXPromptCacheCoordinatorTests: XCTestCase {
 
     XCTAssertNil(state.snapshot)
     XCTAssertNil(state.pendingSnapshotTask)
+    XCTAssertNotNil(
+      state.captureDrainTask, "Invalidation must not lose unfinished capture ownership")
+    XCTAssertTrue(state.captureDrainTask?.isCancelled == true)
     XCTAssertEqual(state.writeToken, originalToken + 1)
     XCTAssertFalse(state.hasSnapshotOrPending)
     XCTAssertFalse(state.isSnapshotReady)
+  }
+
+  private actor CaptureGate {
+    private var opened = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    func wait() async {
+      if opened { return }
+      await withCheckedContinuation { waiter = $0 }
+    }
+    func open() {
+      opened = true
+      waiter?.resume()
+      waiter = nil
+    }
+  }
+
+  func test_invalidatedCaptureStillWaitsForResourceDrain() async {
+    let gate = CaptureGate()
+    let producer = Task { await gate.wait() }
+    addTeardownBlock { await gate.open() }
+    var state = Coordinator.State()
+    state.pendingSnapshotTask = producer
+    state.invalidate()
+    let retained = state.captureDrainTask
+    let premature = expectation(description: "invalidation cannot erase the resource drain")
+    premature.isInverted = true
+    let finished = expectation(description: "capture resources eventually drained")
+    let waiter = Task {
+      await retained?.value
+      premature.fulfill()
+      finished.fulfill()
+    }
+    await fulfillment(of: [premature], timeout: 0.05)
+    await gate.open()
+    await fulfillment(of: [finished], timeout: 2)
+    waiter.cancel()
   }
 
   // MARK: - layerCanReduce: the shared trim/continuation rule

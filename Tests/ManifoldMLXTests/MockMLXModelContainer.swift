@@ -181,6 +181,14 @@ final class MockMLXModelContainer: @unchecked Sendable {
     cache: SendableKVCacheList?,
     parameters: GenerateParameters
   ) async throws -> AsyncStream<Generation> {
+    try await generatePreparedSession(
+      promptTokenIds: promptTokenIds, cache: cache, parameters: parameters
+    ).stream
+  }
+
+  func generatePreparedSession(
+    promptTokenIds: [Int], cache: SendableKVCacheList?, parameters: GenerateParameters
+  ) async throws -> MLXGenerationSession {
     generateCallCount += 1
     lastParameters = parameters
     lastInitialCacheOffsets = cache?.value.map(\.offset)
@@ -196,28 +204,28 @@ final class MockMLXModelContainer: @unchecked Sendable {
     let cache = cache
     let promptTokenCount = promptTokenIds.count
     let completionTokenCount = simulatedCacheCompletionTokenCount
-    return AsyncStream { continuation in
-      let producerTask = Task { [generations, cache, promptTokenCount, completionTokenCount] in
-        for generation in generations {
-          if Task.isCancelled {
-            continuation.finish()
-            return
-          }
-          continuation.yield(generation)
-          await Task.yield()
+    let (stream, continuation) = AsyncStream<Generation>.makeStream()
+    let producerTask = Task { [generations, cache, promptTokenCount, completionTokenCount] in
+      for generation in generations {
+        if Task.isCancelled {
+          continuation.finish()
+          return
         }
-        if let cache {
-          let totalTokenCount = promptTokenCount + completionTokenCount
-          for layer in cache.value {
-            Self.setCacheOffset(layer, tokenCount: totalTokenCount)
-          }
+        continuation.yield(generation)
+        await Task.yield()
+      }
+      if let cache {
+        let totalTokenCount = promptTokenCount + completionTokenCount
+        for layer in cache.value {
+          Self.setCacheOffset(layer, tokenCount: totalTokenCount)
         }
-        continuation.finish()
       }
-      continuation.onTermination = { _ in
-        producerTask.cancel()
-      }
+      continuation.finish()
     }
+    continuation.onTermination = { _ in
+      producerTask.cancel()
+    }
+    return MLXGenerationSession(stream: stream, task: producerTask)
   }
 
   private static func setCacheOffset(_ cache: any KVCache, tokenCount: Int) {

@@ -33,6 +33,16 @@ extension MockMLXModelContainer: MLXModelContainerProtocol {
     MLXPromptCache(makeCacheForGeneration(parameters: parameters))
   }
 
+  func generateSession(
+    input: MLXPreparedInput, cache: MLXPromptCache?, parameters: GenerateParameters,
+    grammar: GBNFGrammar?
+  ) async throws -> MLXGenerationSession {
+    try await generatePreparedSession(
+      promptTokenIds: input.promptTokenIds,
+      cache: cache.map { SendableKVCacheList($0.value) }, parameters: parameters
+    )
+  }
+
   func generate(
     input: MLXPreparedInput,
     cache: MLXPromptCache?,

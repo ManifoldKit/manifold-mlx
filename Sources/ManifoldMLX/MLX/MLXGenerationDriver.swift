@@ -169,7 +169,19 @@ import os
       }
     }()
 
+    let resolvedMarkers = resolveThinkingMarkers(
+      config: config, hints: hints, autoDetected: autoDetectedMarkers
+    )
+    // Bound actual model steps, including buffered text and native tool calls.
+    // Thinking has its own reservation, matching the local-backend contract.
+    let rawTokenLimit: Int? = config.maxOutputTokens.map { output in
+      let visible = max(0, output)
+      let thinking = resolvedMarkers == nil ? 0 : max(0, config.maxThinkingTokens ?? visible)
+      let (total, overflow) = visible.addingReportingOverflow(thinking)
+      return overflow ? Int.max : total
+    }
     let generateConfig = GenerateParameters(
+      maxTokens: rawTokenLimit,
       kvBits: kvBits,
       temperature: config.temperature,
       topP: config.topP,
@@ -207,12 +219,6 @@ import os
     let toolSpecs = MLXChatMessageEncoder.structuralToolSpecs(
       config: config,
       dialect: dialect
-    )
-
-    let resolvedMarkers = resolveThinkingMarkers(
-      config: config,
-      hints: hints,
-      autoDetected: autoDetectedMarkers
     )
 
     // Wait for any pending KV snapshot capture from the previous turn to
@@ -421,10 +427,10 @@ import os
     // `withErrorHandler` is defined outside this repo (external MLX
     // dependency); restructuring this call without its source in front of us
     // risks silently changing which parameter binds the trailing closure.
-    let mlxStream = try await withErrorHandler(
+    let generation = try await withErrorHandler(
       { @Sendable in capture.message = capture.message ?? $0 }
     ) { @Sendable in
-      try await container.generate(
+      try await container.generateSession(
         input: generationInput,
         cache: cache,
         parameters: generateConfig,
@@ -432,76 +438,87 @@ import os
       )
     }
     if let message = capture.message {
+      generation.task.cancel()
+      await generation.task.value
       throw InferenceError.inferenceFailure(message)
     }
 
     let yieldEvery = config.yieldEveryNTokens
     var completionTokenCount = 0
-    outer: for await generation in mlxStream {
-      if Task.isCancelled { break }
-      if let info = generation.info {
-        capturedCompletionInfo = info
-        continue
-      }
-      // Forward tool calls that mlx-swift-lm's own `ToolCallProcessor`
-      // already parsed. For inline formats (Llama 3 `<|python_tag|>`/JSON,
-      // bare JSON) it swallows the call text upstream and emits a
-      // structured `.toolCall` instead of a `.chunk`, so the textual
-      // marker path below never sees those bytes. Without this the parsed
-      // call was silently dropped (empty answer, 0 tools dispatched).
-      // This is mutually exclusive with the chunk path — a swallowed call
-      // produces no `.chunk`, so there is no double-emit with the session
-      // parser; the `<tool_call>` text path remains a fallback for formats
-      // MLX surfaces as visible text.
-      if let nativeCall = generation.toolCall {
-        if isFirstToken {
-          generationStream.setPhase(.streaming)
-          isFirstToken = false
+    await withTaskCancellationHandler { @MainActor in
+      outer: for await generation in generation.stream {
+        if Task.isCancelled { break }
+        if let info = generation.info {
+          capturedCompletionInfo = info
+          continue
         }
-        continuation.yield(.toolCall(MLXToolMarkers.toolCall(fromNative: nativeCall)))
-        continue
-      }
-      guard let rawText = generation.chunk else { continue }
-      // Normalise the Llama python-tag channel (identity for other dialects).
-      // The result can be empty when the whole chunk is a held-back partial
-      // tag suffix; the ingest loop below is a no-op in that case, but the
-      // per-chunk yield cadence still counts this as real generation work.
-      let text = mistralNormalizer.process(llamaNormalizer.process(rawText))
-
-      for finalEvent in session.ingest(text) {
-        if isFirstToken {
-          switch finalEvent {
-          case .token, .thinkingToken, .toolCall:
+        // Forward tool calls that mlx-swift-lm's own `ToolCallProcessor`
+        // already parsed. For inline formats (Llama 3 `<|python_tag|>`/JSON,
+        // bare JSON) it swallows the call text upstream and emits a
+        // structured `.toolCall` instead of a `.chunk`, so the textual
+        // marker path below never sees those bytes. Without this the parsed
+        // call was silently dropped (empty answer, 0 tools dispatched).
+        // This is mutually exclusive with the chunk path — a swallowed call
+        // produces no `.chunk`, so there is no double-emit with the session
+        // parser; the `<tool_call>` text path remains a fallback for formats
+        // MLX surfaces as visible text.
+        if let nativeCall = generation.toolCall {
+          if isFirstToken {
             generationStream.setPhase(.streaming)
             isFirstToken = false
-          default: break
           }
+          continuation.yield(.toolCall(MLXToolMarkers.toolCall(fromNative: nativeCall)))
+          continue
         }
-        if case .token = finalEvent { outputTokenCount += 1 }
-        continuation.yield(finalEvent)
-        if case .thinkingToken = finalEvent {
-          thinkingTokenCount += 1
-          if let limit = config.maxThinkingTokens, thinkingTokenCount >= limit {
-            thinkingLimitReached = true
-            break
-          }
-        }
-      }
-      if thinkingLimitReached { break outer }
-      if let limit = outputLimit, outputTokenCount >= limit { break }
+        guard let rawText = generation.chunk else { continue }
+        completionTokenCount += 1
+        // Normalise the Llama python-tag channel (identity for other dialects).
+        // The result can be empty when the whole chunk is a held-back partial
+        // tag suffix; the ingest loop below is a no-op in that case, but the
+        // per-chunk yield cadence still counts this as real generation work.
+        let text = mistralNormalizer.process(llamaNormalizer.process(rawText))
 
-      // Per-chunk yield: counted on every MLX-emitted chunk regardless
-      // of whether it surfaced as visible text, was swallowed by the
-      // tool-call parser, or wrapped in thinking tags — so the cadence
-      // tracks real generation work.
-      completionTokenCount += 1
-      if yieldEvery > 0 && completionTokenCount % yieldEvery == 0 {
-        if let yieldHook {
-          await yieldHook()
-        } else {
-          await Task.yield()
+        for finalEvent in session.ingest(text) {
+          if isFirstToken {
+            switch finalEvent {
+            case .token, .thinkingToken, .toolCall:
+              generationStream.setPhase(.streaming)
+              isFirstToken = false
+            default: break
+            }
+          }
+          if case .token = finalEvent { outputTokenCount += 1 }
+          continuation.yield(finalEvent)
+          if case .thinkingToken = finalEvent {
+            thinkingTokenCount += 1
+            if let limit = config.maxThinkingTokens, thinkingTokenCount >= limit {
+              thinkingLimitReached = true
+              break
+            }
+          }
+        }
+        if thinkingLimitReached { break outer }
+        if let limit = outputLimit, outputTokenCount >= limit { break }
+
+        // Per-chunk yield: counted on every MLX-emitted chunk regardless
+        // of whether it surfaced as visible text, was swallowed by the
+        // tool-call parser, or wrapped in thinking tags — so the cadence
+        // tracks real generation work.
+        if yieldEvery > 0 && completionTokenCount % yieldEvery == 0 {
+          if let yieldHook {
+            await yieldHook()
+          } else {
+            await Task.yield()
+          }
         }
       }
+
+      // Breaking a consumer loop does not join MLX's independent producer.
+      // No cache snapshot, stream completion or resource release may race it.
+      generation.task.cancel()
+      await generation.task.value
+    } onCancel: {
+      generation.task.cancel()
     }
 
     // Flush the python-tag normaliser first: if a `<|python_tag|>` block was

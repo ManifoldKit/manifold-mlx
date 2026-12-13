@@ -203,6 +203,10 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
   private var _modelContainer: (any MLXModelContainerProtocol)?
   /// Access only under `stateLock`.
   private var _generationTask: Task<Void, Never>?
+  /// Reserved before task launch; survives synchronous stop and joins every
+  /// predecessor before a successor touches model/cache resources.
+  /// Access only under `stateLock`.
+  private var _generationDrainTask: Task<Void, Never>?
   /// Chained arbiter-teardown task. Each `unloadModel`/`secureWipe` appends
   /// its `release`/`clearAll` to this chain (`await previousCleanup?.value`)
   /// so teardown is serialized, and `loadModel` awaits it before issuing a
@@ -434,14 +438,25 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
     // after `unloadModel()` already ran, so the guard doubles as a
     // double-release guard for the normal teardown path.
     let snapshot:
-      (hadRuntime: Bool, previousCleanup: Task<Void, Never>?, id: MLXResourceArbiter.BackendID) =
+      (
+        hadRuntime: Bool, previousCleanup: Task<Void, Never>?, drain: Task<Void, Never>?,
+        snapshot: Task<Void, Never>?, id: MLXResourceArbiter.BackendID
+      ) =
         withStateLock {
-          (_hasInitializedRuntime, _cleanupTask, backendID)
+          _generationTask?.cancel()
+          return (
+            _hasInitializedRuntime, _cleanupTask, _generationDrainTask,
+            _promptCacheState.captureDrainTask, backendID
+          )
         }
     guard snapshot.hadRuntime else { return }
     let previousCleanup = snapshot.previousCleanup
+    let drain = snapshot.drain
+    let pendingSnapshot = snapshot.snapshot
     let id = snapshot.id
     Task.detached {
+      await drain?.value
+      await pendingSnapshot?.value
       await previousCleanup?.value
       await MLXResourceArbiter.shared.release(backendID: id)
     }
@@ -479,6 +494,8 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
     // trained maximum (`_manifest?.contextWindow`) to warn loudly rather
     // than let the session silently exceed either (#2348, `reportContextCheck`).
     unloadModel()
+    await withStateLock { _generationDrainTask }?.value
+    await pendingCleanupTask()?.value
 
     // Stage the bundled `mlx.metallib` next to the running binary before the
     // first MLX GPU operation. Under a command-line `swift build` this is
@@ -679,7 +696,12 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
     /// escaping task closure has captured it.
     let generationEpoch: UInt64
     let snapshot: GenerationCallSnapshot
-    (snapshot, generationEpoch) = try withStateLock {
+    let readiness:
+      (
+        generation: Task<Void, Never>?, cleanup: Task<Void, Never>?, capture: Task<Void, Never>?
+      )
+    let generationFinished: AsyncStream<Void>.Continuation
+    (snapshot, generationEpoch, readiness, generationFinished) = try withStateLock {
       guard _isModelLoaded, let container = _modelContainer else {
         throw InferenceError.inferenceFailure("No model loaded")
       }
@@ -702,13 +724,19 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
         autoDetectedMarkers: _autoDetectedThinkingMarkers,
         kvCacheReuseEligible: _kvCacheReuseEligible,
         pendingSnapshotTask: _promptCacheState.pendingSnapshotTask,
+        cacheWriteToken: _promptCacheState.writeToken,
         grammar: Self.wrapToolCallGrammarIfNeeded(
           parsedGrammar, dialect: _dialect, tools: config.tools,
           toolChoice: config.toolChoice
         ),
         hints: hints
       )
-      return (snapshot, claimedEpoch)
+      // Publish the completion barrier before exposing the launch window.
+      // Even a task cancelled before installation must drain its predecessor.
+      let prior = (_generationDrainTask, _cleanupTask, _promptCacheState.captureDrainTask)
+      let (finished, continuation) = AsyncStream<Void>.makeStream()
+      _generationDrainTask = Task { for await _ in finished {} }
+      return (snapshot, claimedEpoch, prior, continuation)
     }
     Self.logger.debug("MLX generate started")
 
@@ -717,10 +745,15 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
 
     let task = Task { @MainActor [weak self, generationStream] in
       defer {
+        generationFinished.finish()
         Self.logger.debug("MLX generate finished")
       }
 
       do {
+        await readiness.generation?.value
+        await readiness.cleanup?.value
+        await readiness.capture?.value
+        try Task.checkCancellation()
         let driver = MLXGenerationDriver()
         let result = try await driver.generate(
           prompt: prompt,
@@ -734,7 +767,8 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
           dialect: snapshot.dialect,
           autoDetectedMarkers: snapshot.autoDetectedMarkers,
           kvCacheReuseEligible: snapshot.kvCacheReuseEligible,
-          pendingSnapshotTask: snapshot.pendingSnapshotTask,
+          pendingSnapshotTask: self?.withStateLock { self?._promptCacheState.pendingSnapshotTask }
+            ?? snapshot.pendingSnapshotTask,
           // Closure re-reads the snapshot AFTER the driver awaits
           // `pendingSnapshotTask`, so we see the value the prior turn's
           // snapshot task wrote rather than the nil we'd have captured here.
@@ -755,15 +789,17 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
           }
         )
 
-        if let self {
-          self.clearIsGeneratingIfCurrent(epoch: generationEpoch)
-        }
         generationStream.setPhase(.done)
         if let self, let snapshotInputs = result.snapshotInputs {
           self.scheduleSnapshotCaptureLocked(
             cache: snapshotInputs.cache,
-            promptTokenIds: snapshotInputs.promptTokenIds
+            promptTokenIds: snapshotInputs.promptTokenIds,
+            epoch: generationEpoch,
+            cacheWriteToken: snapshot.cacheWriteToken
           )
+        }
+        if let self {
+          self.clearIsGeneratingIfCurrent(epoch: generationEpoch)
         }
         continuation.finish()
       } catch {
@@ -916,6 +952,7 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
     let autoDetectedMarkers: ThinkingMarkers?
     let kvCacheReuseEligible: Bool
     let pendingSnapshotTask: Task<Void, Never>?
+    let cacheWriteToken: UInt64
     let grammar: GBNFGrammar?
     let hints: GenerationRuntimeHints
   }
@@ -978,9 +1015,16 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
   @MainActor
   private func scheduleSnapshotCaptureLocked(
     cache: MLXPromptCache,
-    promptTokenIds: [Int]
+    promptTokenIds: [Int],
+    epoch: UInt64,
+    cacheWriteToken: UInt64
   ) {
     withStateLock {
+      // Reset/wipe can invalidate a live turn without changing its epoch.
+      // Reject before creating GPU work that cleanup could otherwise miss.
+      guard _generationEpoch == epoch, _isModelLoaded,
+        _promptCacheState.writeToken == cacheWriteToken
+      else { return }
       _promptCacheState.writeToken &+= 1
       let snapshotWriteToken = _promptCacheState.writeToken
       let snapshotTask = MLXPromptCacheCoordinator.makeSnapshotCaptureTask(
@@ -1106,22 +1150,18 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
   /// to accept a resend while the outgoing generation's MLX work may still be
   /// unwinding on the GPU. `MLXGenerationDriver` breaks its token loop only at
   /// the top of the next chunk, so one more forward pass is typically already
-  /// dispatched, and the abandoned mlx-swift-lm producer task cancels
-  /// cooperatively too. Successor and predecessor can therefore overlap
-  /// briefly by design. The prompt-cache capture — the path that mutates KV
-  /// state off the driver's own timeline — is excluded on the cancel path
-  /// (`snapshotInputs` is gated on `completedNormally`), so it cannot race a
-  /// successor's cache. If #157 is ever root-caused to overlapping GPU work,
-  /// this is the seam to look at first.
+  /// dispatched. The cancellation remains synchronous, while the reserved
+  /// completion chain makes a successor wait for producer teardown before
+  /// preparing its input/cache. `unloadAndWait` observes the same barrier.
   public func stopGeneration() {
-    withStateLock {
-      _generationTask?.cancel()
-      _generationTask = nil
-      // Order matters only in that both happen under one lock: the
-      // outgoing task can never observe a half-updated state.
-      _generationEpoch &+= 1
-      _isGenerating = false
-    }
+    withStateLock { stopGenerationLocked() }
+  }
+
+  private func stopGenerationLocked() {
+    _generationTask?.cancel()
+    _generationTask = nil
+    _generationEpoch &+= 1
+    _isGenerating = false
   }
 
   /// Teardown hook for a generation task: clears `_isGenerating` only if
@@ -1138,14 +1178,18 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
   }
 
   public func unloadModel() {
-    stopGeneration()
     // Only touch MLX's Memory namespace after a real model load has
     // initialized the runtime in this process. Injected test doubles do not
     // compile the metallib, so releasing the arbiter claim after
     // `_inject(...)` would trip the same failure this guard exists to
     // avoid (the arbiter calls `Memory.clearCache()` on the last release).
-    let hadInitializedRuntime: Bool = withStateLock {
-      let had = _hasInitializedRuntime
+    withStateLock {
+      // Stop and close admission atomically; no generation can slip between
+      // cancellation and marking the container unloaded.
+      stopGenerationLocked()
+      if _hasInitializedRuntime {
+        scheduleResourceCleanupLocked(clearAll: false)
+      }
       _modelContainer = nil
       _isModelLoaded = false
       _isGenerating = false
@@ -1159,38 +1203,12 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
       _promptCacheState.invalidate()
       _kvCacheReuseEligible = false
       _hasInitializedRuntime = false
-      return had
-    }
-    if hadInitializedRuntime {
-      // The protocol contract for `unloadModel()` is synchronous, but
-      // cache eviction does not need to block teardown — so we still
-      // spawn a task rather than awaiting. The arbiter clears
-      // `MLX.Memory` only on the last release; while sibling MLX backends
-      // are still loaded, this preserves their pooled buffers — that's
-      // the whole point of routing through the arbiter rather than
-      // calling `Memory.clearCache()` directly.
-      //
-      // Chain onto the prior cleanup (`await previousCleanup?.value`) and
-      // store the result so the next `loadModel` can await it before
-      // claiming. This serializes teardown vs a following load and stops
-      // a stale `release` from dropping a fresh `claim`.
-      let id = backendID
-      let previousCleanup = withStateLock { () -> Task<Void, Never>? in
-        let prior = _cleanupTask
-        _cleanupTask = nil
-        return prior
-      }
-      let cleanup = Task {
-        await previousCleanup?.value
-        await MLXResourceArbiter.shared.release(backendID: id)
-      }
-      withStateLock { _cleanupTask = cleanup }
     }
     Self.logger.info("MLX backend unloaded")
   }
 
-  /// Schedules the same arbiter teardown as ``unloadModel()`` and awaits the
-  /// chained cleanup task that releases this backend's cache claim.
+  /// Cancels and joins generation/cache work, then awaits the same chained
+  /// resource teardown as ``unloadModel()`` before returning.
   ///
   /// Production code that drops the backend can keep calling fire-and-forget
   /// ``unloadModel()`` — but the reload loop, programmatic back-to-back load
@@ -1199,7 +1217,26 @@ public final class MLXBackend: InferenceBackend, @unchecked Sendable {
   /// `LlamaBackend.unloadAndWait()`.
   public func unloadAndWait() async {
     unloadModel()
+    await withStateLock { _generationDrainTask }?.value
     await pendingCleanupTask()?.value
+  }
+
+  /// Called under stateLock so a later admission cannot miss this cleanup.
+  private func scheduleResourceCleanupLocked(clearAll: Bool) {
+    let prior = _cleanupTask
+    let drain = _generationDrainTask
+    let snapshot = _promptCacheState.captureDrainTask
+    let id = backendID
+    _cleanupTask = Task {
+      await drain?.value
+      await snapshot?.value
+      await prior?.value
+      if clearAll {
+        await MLXResourceArbiter.shared.clearAll()
+      } else {
+        await MLXResourceArbiter.shared.release(backendID: id)
+      }
+    }
   }
 
   /// Snapshots the pending arbiter-cleanup task under `stateLock`. Callers
@@ -1238,29 +1275,11 @@ extension MLXBackend {
   /// residue in currently-active Metal allocations (e.g. mid-stream) is
   /// not affected.
   public func secureWipe() {
-    let hasRuntime = withStateLock { () -> Bool in
+    withStateLock {
+      if _hasInitializedRuntime {
+        scheduleResourceCleanupLocked(clearAll: true)
+      }
       _promptCacheState.invalidate()
-      return _hasInitializedRuntime
-    }
-    if hasRuntime {
-      // `secureWipe` is an explicit eviction request — the docstring
-      // promises the pooled buffers are returned to the OS. Because the
-      // pool is process-global, partial scrubbing isn't possible: route
-      // through `clearAll` so the arbiter drops accounting state too,
-      // and surviving sibling backends will re-claim on their next
-      // load. Chain it through `_cleanupTask` (same barrier as
-      // `unloadModel`) so a following `loadModel`'s `claim` can't be
-      // dropped by this `clearAll`.
-      let previousCleanup = withStateLock { () -> Task<Void, Never>? in
-        let prior = _cleanupTask
-        _cleanupTask = nil
-        return prior
-      }
-      let cleanup = Task {
-        await previousCleanup?.value
-        await MLXResourceArbiter.shared.clearAll()
-      }
-      withStateLock { _cleanupTask = cleanup }
     }
   }
 }

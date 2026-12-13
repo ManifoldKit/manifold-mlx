@@ -70,16 +70,9 @@ final class MLXCancelResendSoakTests: XCTestCase {
       // arbiter's cleanup chaining is per-instance, so nothing otherwise
       // orders one test's release against the next test's claim.
       //
-      // Scope, stated precisely (review finding D): this awaits the
-      // *arbiter cleanup task*, not the generation task, so it closes the
-      // cross-instance ordering hole and nothing more. It does **not**
-      // restore the 2s settle the driver this file replaces used at the
-      // same point ("tearing down mid-flight produces its own
-      // driver-artefact crash and confounds the reproduction we are
-      // actually hunting"). Ordering a cancelled generation's unwinding
-      // against `Memory.clearCache()` would need a settle-sleep or a full
-      // drain, costing wall clock or #157 fidelity; the residual risk
-      // here is identical to every sibling in this target.
+      // The barrier now joins the upstream producer and pending cache work
+      // before releasing the arbiter claim, including a cancelled turn.
+      // No settle sleep is needed to make teardown safe.
       await backend.unloadAndWait()
     }
     loadedBackends.removeAll()

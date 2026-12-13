@@ -347,16 +347,16 @@ final class MLXStopGenerationContractTests: XCTestCase {
       hints: GenerationRuntimeHints()
     )
     let secondConsumer = Task { await drain(secondStream) }
-    await awaitOrFail("successor generation to reach its gate") {
-      await secondGate.waitUntilArrived()
-    }
-    XCTAssertTrue(backend.isGenerating, "Precondition: the successor must be in flight")
+    XCTAssertTrue(backend.isGenerating, "The admitted successor must own the generating flag")
 
-    // Release the superseded generation and wait for it to fully unwind —
-    // this is the moment its teardown would clobber the successor's flag.
+    // Admission is synchronous, but model work waits for the superseded
+    // producer to drain. Release it before waiting for the successor's gate.
     await firstGate.open()
     await awaitOrFail("superseded generation to fully unwind") {
       _ = await firstConsumer.value
+    }
+    await awaitOrFail("successor generation to reach its gate") {
+      await secondGate.waitUntilArrived()
     }
 
     XCTAssertTrue(

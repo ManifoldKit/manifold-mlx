@@ -64,7 +64,14 @@ import os
 
   public struct State {
     public var snapshot: Snapshot?
-    public var pendingSnapshotTask: Task<Void, Never>?
+    public var pendingSnapshotTask: Task<Void, Never>? {
+      didSet {
+        if let pendingSnapshotTask { captureDrainTask = pendingSnapshotTask }
+      }
+    }
+    /// Logical invalidation cancels a capture, but cannot erase ownership of
+    /// its possibly cancellation-deaf MLX work before teardown joins it.
+    public private(set) var captureDrainTask: Task<Void, Never>?
     public var writeToken: UInt64 = 0
 
     public init() {}
