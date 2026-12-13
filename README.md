@@ -1,10 +1,19 @@
 # manifold-mlx
 
+> **Maintenance paused — 13 December 2026.** This project is inactive. The
+> published code and documentation remain available as historical reference,
+> provided as-is under the [existing MIT license](LICENSE). Forks and adaptations
+> are welcome under those terms. There is no timetable for upstream reviews,
+> merges, fixes, releases, compatibility updates, or security responses.
+> See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for the
+> current contribution and security-support status. Technical documentation below
+> describes the published implementation, not an ongoing maintenance commitment.
+
 MLX inference and diffusion backends for [ManifoldKit](https://github.com/ManifoldKit/ManifoldKit) — the `ManifoldMLX` module plus its vendored `FluxSwift` and `StableDiffusion` targets, split out of the core package as part of the v0.48 packaging release (ManifoldKit#1749) so that `swift build` of core never drags mlx-swift, and heavy backends are one `.package` line away.
 
 It provides Apple-Silicon-native text generation (mlx-swift-lm model families incl. MoE Gemma 4 via MLXVLM routing), prompt/KV cache coordination, a resource arbiter, capability probing, and FLUX.1 / Stable Diffusion image generation.
 
-> **Temporary module names — pre-0.48 only.** Until ManifoldKit's C2 removal PR deletes the in-core `ManifoldMLX`/`FluxSwift`/`StableDiffusion` targets, SwiftPM's graph-wide target-name uniqueness forces this package to ship the modules as **`ManifoldMLX`**, `FluxSwift`, `StableDiffusion`. They are renamed to their real names in one commit before the first `0.1.0` tag (see the `NOTE(C2)` in `Package.swift`). If you are reading this after a 0.1.0 tag exists and still see `Kit` names, file an issue.
+> **Temporary module names — pre-0.48 only.** Until ManifoldKit's C2 removal PR deletes the in-core `ManifoldMLX`/`FluxSwift`/`StableDiffusion` targets, SwiftPM's graph-wide target-name uniqueness forces this package to ship the modules as **`ManifoldMLX`**, `FluxSwift`, `StableDiffusion`. They are renamed to their real names in one commit before the first `0.1.0` tag (see the `NOTE(C2)` in `Package.swift`). This is a historical packaging note, not a request for new upstream issue reports.
 
 ## Install
 
