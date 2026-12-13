@@ -129,6 +129,18 @@ for try await event in stream {
 ``MLXBackend`` requires real Apple Silicon hardware — it will not function in
 the iOS Simulator. Gate Metal-dependent paths with `#if !targetEnvironment(simulator)`.
 
+`stopGeneration()` clears the generating flag synchronously, so a caller may
+submit the next request immediately. The next request waits for the outgoing
+native producer and pending cache work to finish before preparing or generating.
+Use `unloadAndWait()` when the caller needs an awaited teardown barrier; ordinary
+`unloadModel()` schedules the same safe cleanup.
+
+The output budget also reaches the native decoder, including when a tool parser
+buffers text. An active thinking parser adds its thinking reservation to that
+native limit. The combined allocation bounds model work; reasoning and tool
+syntax can consume it before a visible answer is produced. A nil output budget
+explicitly leaves native decoding uncapped.
+
 ### `MLXCachePolicy` — tune the Metal buffer pool
 
 MLX maintains a process-global pool of freed Metal buffers. The default

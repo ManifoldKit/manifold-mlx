@@ -57,6 +57,21 @@ import MLXLMCommon
   }
 }
 
+/// The stream and the producer that still owns its model and KV-cache work.
+///
+/// Stream exhaustion alone is not a resource barrier: the producer can still
+/// be unwinding after its final event. Callers must cancel on early exit and
+/// await `task.value` before releasing or reusing generation resources.
+@_spi(Testing) public struct MLXGenerationSession: Sendable {
+  public let stream: AsyncStream<Generation>
+  public let task: Task<Void, Never>
+
+  public init(stream: AsyncStream<Generation>, task: Task<Void, Never>) {
+    self.stream = stream
+    self.task = task
+  }
+}
+
 /// Abstraction over `ModelContainer` so `MLXBackend` can be tested without real hardware.
 ///
 /// `LMInput` and `[KVCache]` are wrapped so `MLXBackend` can own prompt preparation,
@@ -103,6 +118,14 @@ import MLXLMCommon
     parameters: GenerateParameters,
     grammar: GBNFGrammar?
   ) async throws -> AsyncStream<Generation>
+
+  /// Starts generation without discarding the producer's completion barrier.
+  func generateSession(
+    input: MLXPreparedInput,
+    cache: MLXPromptCache?,
+    parameters: GenerateParameters,
+    grammar: GBNFGrammar?
+  ) async throws -> MLXGenerationSession
 }
 
 @_spi(Testing) extension MLXModelContainerProtocol {
@@ -167,16 +190,9 @@ import MLXLMCommon
     cache: MLXPromptCache?,
     parameters: GenerateParameters
   ) async throws -> AsyncStream<Generation> {
-    try await perform(nonSendable: (input.lmInput, cache?.value)) { context, values in
-      let (input, cache) = values
-      return try MLXLMCommon.generate(
-        input: input,
-        cache: cache,
-        parameters: parameters,
-        context: context,
-        wiredMemoryTicket: nil
-      )
-    }
+    try await generateSession(
+      input: input, cache: cache, parameters: parameters, grammar: nil
+    ).stream
   }
 
   public func generate(
@@ -185,11 +201,17 @@ import MLXLMCommon
     parameters: GenerateParameters,
     grammar: GBNFGrammar?
   ) async throws -> AsyncStream<Generation> {
-    // No grammar → identical to the plain path (keeps KV-cache
-    // quantization, speculative paths, etc.).
-    guard let grammar else {
-      return try await generate(input: input, cache: cache, parameters: parameters)
-    }
+    try await generateSession(
+      input: input, cache: cache, parameters: parameters, grammar: grammar
+    ).stream
+  }
+
+  public func generateSession(
+    input: MLXPreparedInput,
+    cache: MLXPromptCache?,
+    parameters: GenerateParameters,
+    grammar: GBNFGrammar?
+  ) async throws -> MLXGenerationSession {
     // Grammar path (#96, option B): build the grammar processor inside
     // `perform` where the tokenizer is reachable, compose it over the
     // parameters' penalty processor, and drive the direct `TokenIterator`.
@@ -200,27 +222,34 @@ import MLXLMCommon
     // with an unquantized KV cache.
     return try await perform(nonSendable: (input.lmInput, cache?.value)) { context, values in
       let (input, cache) = values
-      let processor = MLXGrammarLogitProcessor(
-        grammar: grammar,
-        tokenizer: context.tokenizer,
-        base: parameters.processor()
-      )
-      let iterator = try TokenIterator(
-        input: input,
-        model: context.model,
-        cache: cache,
-        processor: processor,
-        sampler: parameters.sampler(),
-        prefillStepSize: parameters.prefillStepSize,
-        maxTokens: parameters.maxTokens
-      )
-      let (stream, _) = MLXLMCommon.generateTask(
+      let iterator: TokenIterator
+      if let grammar {
+        let processor = MLXGrammarLogitProcessor(
+          grammar: grammar,
+          tokenizer: context.tokenizer,
+          base: parameters.processor()
+        )
+        iterator = try TokenIterator(
+          input: input,
+          model: context.model,
+          cache: cache,
+          processor: processor,
+          sampler: parameters.sampler(),
+          prefillStepSize: parameters.prefillStepSize,
+          maxTokens: parameters.maxTokens
+        )
+      } else {
+        // The parameter-based initializer preserves plain-path KV quantization.
+        iterator = try TokenIterator(
+          input: input, model: context.model, cache: cache, parameters: parameters)
+      }
+      let (stream, task) = MLXLMCommon.generateTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
         tokenizer: context.tokenizer,
         iterator: iterator
       )
-      return stream
+      return MLXGenerationSession(stream: stream, task: task)
     }
   }
 }

@@ -100,9 +100,11 @@ final class RecordProvenanceIntegrationTests: XCTestCase {
     for record in records {
       XCTAssertEqual(record.backend, "mlx", "backend must be the real value, never a placeholder")
       XCTAssertNotEqual(record.model, "unknown", "model must be derived from the loaded directory")
-      XCTAssertTrue(
-        record.model.contains("Mistral"),
-        "expected the real model id to survive into the record; got: \(record.model)"
+      // An explicit MLX_TEST_MODEL overrides the preferred family. Verify
+      // the selected artifact's identity rather than assuming Mistral won.
+      XCTAssertEqual(
+        "\(record.model)-\(record.quant)", modelDir.lastPathComponent,
+        "the emitted model and quant must identify the snapshot actually loaded"
       )
       XCTAssertEqual(record.quant, "4bit", "quant must be the real decomposed label")
       XCTAssertEqual(
