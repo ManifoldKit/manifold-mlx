@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.7](https://github.com/ManifoldKit/manifold-mlx/compare/v0.6.6...v0.6.7) (2026-12-13)
+
+
+### Highlights
+
+#### Finish native work before reusing model resources
+
+Stop, immediate resend and unload now retain and join the native generation task before reusing or clearing model and cache resources. Snapshot capture and cleanup finish in the same ownership chain, so ending the public stream cannot leave native work using released state. [#228](https://github.com/ManifoldKit/manifold-mlx/pull/228)
+
+#### Enforce output budgets inside native decoding
+
+Generation limits reach the native decoder, including requests that buffer tool-call text before emitting it. Thinking reservations and visible text share the aggregate native cap; the limit does not promise a separate quota of visible answer tokens.
+
+### Dependencies
+
+Requires ManifoldKit 0.80.2 or later in the 0.80 series.
+
 ## [0.6.6](https://github.com/ManifoldKit/manifold-mlx/compare/v0.6.5...v0.6.6) (2026-11-21)
 
 ### Highlights
